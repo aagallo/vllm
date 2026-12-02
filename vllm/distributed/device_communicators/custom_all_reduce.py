@@ -103,6 +103,28 @@ def _can_p2p(rank: int, world_size: int) -> bool:
     return True
 
 
+def _is_fully_connected(
+    group: ProcessGroup, device: torch.device, world_size: int
+) -> bool:
+    """Return whether the group's GPUs on this node are all linked by NVLink.
+
+    Collective over ``group``: every rank contributes its physical device ID,
+    so every rank queries the same set of devices.
+    """
+    # device.index is a visible ordinal, not a logical local ID.
+    physical_device_id = current_platform.visible_device_id_to_physical_device_id(
+        device.index
+    )
+    tensor = torch.tensor([physical_device_id], dtype=torch.int, device="cpu")
+    gather_list = [
+        torch.tensor([0], dtype=torch.int, device="cpu") for _ in range(world_size)
+    ]
+    dist.all_gather(gather_list, tensor, group=group)
+    physical_device_ids = [t.item() for t in gather_list]
+    assert current_platform.is_cuda_alike()
+    return current_platform.is_fully_connected(physical_device_ids)
+
+
 def _supports_mnnvl_multimem_reduce_scatter(
     device: torch.device, world_size: int
 ) -> bool:
@@ -261,21 +283,9 @@ class CustomAllreduce:
                     CUSTOM_ALL_REDUCE_MAX_SIZES[device_capability_str][world_size],
                     max_size,
                 )
-        # device.index is a visible ordinal, not a logical local ID.
-        fully_connected = False
-        if same_node:
-            physical_device_id = (
-                current_platform.visible_device_id_to_physical_device_id(device.index)
-            )
-            tensor = torch.tensor([physical_device_id], dtype=torch.int, device="cpu")
-            gather_list = [
-                torch.tensor([0], dtype=torch.int, device="cpu")
-                for _ in range(world_size)
-            ]
-            dist.all_gather(gather_list, tensor, group=self.group)
-            physical_device_ids = [t.item() for t in gather_list]
-            assert current_platform.is_cuda_alike()
-            fully_connected = current_platform.is_fully_connected(physical_device_ids)
+        fully_connected = same_node and _is_fully_connected(
+            self.group, device, world_size
+        )
         if same_node and world_size > 2 and not fully_connected:
             logger.warning(
                 "Custom allreduce is disabled because it's not supported on"
