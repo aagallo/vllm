@@ -13,6 +13,10 @@ changes that matter for this question:
 * every graph replay is timed with CUDA events, so median and p99 per op are
   reported, not only the mean.
 
+Before any communicator is built it runs vLLM's functional P2P check (CUDA
+IPC write/readback for every GPU pair) and exits with status 2, naming the
+failed directions, if peer writes do not arrive.
+
 It also records what the *auto* gate decides on this host (PCIe IPC auto
 decision, CustomAllreduce enabled or not), so the topology and the latency
 table end up in the same JSON.
@@ -97,6 +101,59 @@ def time_backend(fn, inp, ctx, warmup: int, trials: int, use_graph: bool):
     return samples, out
 
 
+def p2p_preflight(rank: int, world: int, cpu_group) -> dict:
+    """Run vLLM's functional P2P check (the CUDA IPC write/readback behind
+    gpu_p2p_access_check) for every ordered pair of the local GPUs before any
+    communicator exists, and exit non-zero naming the failed directions.
+
+    Drivers can report P2P (``nvidia-smi topo -p2p``) on platforms that drop
+    peer writes, where NCCL and IPC all-reduce warmups stall instead of
+    failing. The verdict also seeds vLLM's in-process P2P cache, so the auto
+    gate below sees the same result without a second test.
+    """
+    from vllm.distributed.device_communicators import all_reduce_utils
+
+    verdict = [None]
+    if rank == 0:
+        pairs = [(i, j) for i in range(world) for j in range(world)]
+        start = time.perf_counter()
+        ok = all_reduce_utils.can_actually_p2p(*zip(*pairs))
+        verdict = [
+            {
+                "cache": {f"{i}->{j}": bool(r) for (i, j), r in zip(pairs, ok)},
+                "seconds": round(time.perf_counter() - start, 2),
+            }
+        ]
+    dist.broadcast_object_list(verdict, src=0, group=cpu_group)
+    cache = verdict[0]["cache"]
+    cross = [k for k in cache if len(set(k.split("->"))) == 2]
+    failed = [k for k in cross if not cache[k]]
+    if rank == 0:
+        print(
+            f"P2P preflight: {len(cross) - len(failed)}/{len(cross)} cross-GPU "
+            f"directions passed CUDA IPC write/readback in "
+            f"{verdict[0]['seconds']} s",
+            flush=True,
+        )
+    if failed:
+        if rank == 0:
+            print(
+                "P2P preflight FAILED for " + ", ".join(failed) + ": CUDA IPC "
+                "write/readback between these GPUs fails, so NCCL and IPC "
+                "all-reduces may stall or corrupt results. Drivers can report "
+                "P2P (nvidia-smi topo -p2p r) even then, and vLLM's default "
+                "VLLM_SKIP_P2P_CHECK=1 trusts the driver (see "
+                "vllm-project/vllm#51513). Select GPUs with working P2P via "
+                "CUDA_VISIBLE_DEVICES or fix the platform (often PCIe ACS with "
+                "the IOMMU in translated mode: BIOS ACS off or iommu=pt).",
+                flush=True,
+            )
+        dist.destroy_process_group()
+        raise SystemExit(2)
+    all_reduce_utils._gpu_p2p_access_cache = cache
+    return verdict[0]
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--hidden", type=int, nargs="+", default=DEFAULT_HIDDEN)
@@ -123,6 +180,7 @@ def main() -> None:
     device = torch.device(f"cuda:{local_rank}")
     torch.accelerator.set_device_index(device)
     cpu_group = dist.new_group(backend="gloo")
+    preflight = p2p_preflight(rank, world, cpu_group)
     nccl_group = dist.new_group(backend="nccl")
 
     from vllm.distributed.device_communicators import (
@@ -152,6 +210,7 @@ def main() -> None:
         "gpu": torch.cuda.get_device_name(device),
         "capability": ".".join(map(str, torch.cuda.get_device_capability(device))),
         "flashinfer_pcie_ipc_available": pcie_ipc._pcie_ipc_available,
+        "p2p_preflight": preflight,
         "pcie_ipc_auto_enabled": not auto.disabled,
         "custom_allreduce_enabled": not ca.disabled,
         "can_access_peer": [
